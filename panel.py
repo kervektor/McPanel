@@ -1,24 +1,26 @@
-
 # Frameworks and import
+import httpx
 import asyncio
 import json
 from pathlib import Path
 import psutil
+import sys
 from textual import work
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import (
     Header, Button, RichLog, Static, Input, Label,
-    TabbedContent, TabPane, DataTable
+        TabbedContent, TabPane, DataTable
 )
 
 # Server Settings
 JAR_NAME = "server.jar"
 RAM_MIN = "2G"
 RAM_MAX = "4G"
-CONFIG_FILE = Path(__file__).parent / "config.json"
-
+BASE_DIR = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
+CONFIG_FILE = BASE_DIR / "config.json"
+MODRINTH_API = "https://" + "api." + "modrinth.com" + "/v2"
 
 def save_server_dir(path: Path) -> None:
     CONFIG_FILE.write_text(
@@ -34,8 +36,7 @@ def find_server_dir() -> Path | None:
         if (saved_path / JAR_NAME).exists():
             return saved_path
 
-    base_dir = Path(__file__).parent
-    for candidate in [base_dir, base_dir / "server"]:
+    for candidate in [BASE_DIR, BASE_DIR / "server"]:
         if (candidate / JAR_NAME).exists():
             save_server_dir(candidate)
             return candidate
@@ -111,6 +112,17 @@ class MinecraftPanel(App):
         height: 1fr;
         margin-top: 1;
     }
+    #download_table {
+        height: 1fr;
+        margin-top: 1;
+    }
+    #search_bar {
+     height: 3;
+    }
+    #plugin_search_input {
+     width: 1fr;
+     margin-right: 1;
+    }
     """
 
     def __init__(self):
@@ -140,6 +152,13 @@ class MinecraftPanel(App):
                 yield Button("Refresh list", id="btn_refresh_plugins", variant="primary")
                 yield DataTable(id="plugins_table")
 
+            with TabPane("Download", id="tab_download"):
+                with Horizontal(id="search_bar"):
+                    yield Input(placeholder="Search plugins on Modrinth (e.g. EssentialsX, Vault)...", id="plugin_search_input")
+                    yield Button("Search", id="btn_search_plugin", variant="primary")
+                yield DataTable(id="download_table")
+                yield Static("Select a plugin row and press Enter to download.", id="download_status")
+
     def on_mount(self) -> None:
         self.set_interval(1.0, self.update_stats)
 
@@ -153,6 +172,10 @@ class MinecraftPanel(App):
         table.cursor_type = "row"
         table.add_columns("Plugin File", "Status", "Size (KB)")
         self.refresh_plugins()
+
+        dl_table = self.query_one("#download_table", DataTable)
+        dl_table.cursor_type = "row"
+        dl_table.add_columns("Name", "Downloads", "Description")
 
     def update_stats(self) -> None:
         stats_widget = self.query_one("#status_text", Static)
@@ -192,18 +215,93 @@ class MinecraftPanel(App):
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
         if not self.server_dir or not event.row_key.value:
             return
+    
+        if event.data_table.id == "plugins_table":
+            filename = event.row_key.value
+            plugins_dir = self.server_dir / "plugins"
+            file_path = plugins_dir / filename
 
-        filename = event.row_key.value
-        plugins_dir = self.server_dir / "plugins"
-        file_path = plugins_dir / filename
+            if filename.endswith(".jar"):
+                file_path.rename(plugins_dir / f"{filename}.disabled")
+            elif filename.endswith(".jar.disabled"):
+                new_name = filename.removesuffix(".disabled")
+                file_path.rename(plugins_dir / new_name)
 
-        if filename.endswith(".jar"):
-            file_path.rename(plugins_dir / f"{filename}.disabled")
-        elif filename.endswith(".jar.disabled"):
-            new_name = filename.removesuffix(".disabled")
-            file_path.rename(plugins_dir / new_name)
+            self.refresh_plugins()
 
-        self.refresh_plugins()
+        elif event.data_table.id == "download_table":
+            self.download_plugin(event.row_key.value)
+
+    @work
+    async def search_plugins(self) -> None:
+        query = self.query_one("#plugin_search_input", Input).value.strip()
+        status = self.query_one("#download_status", Static)
+        table = self.query_one("#download_table", DataTable)
+
+        if not query:
+            return
+
+        status.update(f"[cyan]Searching '{query}' on Modrinth...[/]")
+        table.clear()
+
+        url = f"{MODRINTH_API}/search"
+        params = {
+            "query": query,
+            "facets": '[["project_type:plugin"]]',
+            "limit": 15,
+        }
+
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.get(url, params=params)
+                resp.raise_for_status()
+                hits = resp.json().get("hits", [])
+
+            for item in hits:
+                table.add_row(
+                    item["title"],
+                    str(item["downloads"]),
+                    item["description"][:50],
+                    key=item["project_id"],
+                )
+            status.update(f"[green]Found {len(hits)} plugins. Click a row to install.[/]")
+        except Exception as e:
+            status.update(f"[red]Search error: {e}[/]")
+
+    @work
+    async def download_plugin(self, project_id: str) -> None:
+        status = self.query_one("#download_status", Static)
+        if not self.server_dir:
+            status.update("[red]Server folder not found![/]")
+            return
+
+        status.update("[cyan]Fetching plugin file from Modrinth...[/]")
+        url = f"{MODRINTH_API}/project/{project_id}/version"
+
+        try:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=30.0) as client:
+                resp = await client.get(url)
+                resp.raise_for_status()
+                versions = resp.json()
+
+                if not versions:
+                    status.update("[red]No downloadable files found for this plugin.[/]")
+                    return
+
+                latest_file = versions[0]["files"][0]
+                file_url = latest_file["url"]
+                filename = latest_file["filename"]
+
+                status.update(f"[cyan]Downloading {filename}...[/]")
+                jar_resp = await client.get(file_url)
+                jar_resp.raise_for_status()
+                plugins_dir = self.server_dir / "plugins"
+                plugins_dir.mkdir(exist_ok=True)
+                (plugins_dir / filename).write_bytes(jar_resp.content)
+                self.refresh_plugins()
+                status.update(f"[bold green]Installed {filename} into plugins/![/]")
+        except Exception as e:
+            status.update(f"[red]Download error: {e}[/]")
 
     def is_eula_accepted(self) -> bool:
         eula_file = self.server_dir / "eula.txt"
@@ -240,8 +338,9 @@ class MinecraftPanel(App):
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
         )
-        asyncio.create_task(self.read_logs())
+        self.read_logs()
 
+    @work(exclusive=False)
     async def read_logs(self) -> None:
         log = self.query_one("#console", RichLog)
         while self.process and self.process.stdout:
@@ -261,6 +360,7 @@ class MinecraftPanel(App):
         else:
             log.write("[red]Error: Server is offline.[/]")
 
+    @work
     async def restart_server(self) -> None:
         log = self.query_one("#console", RichLog)
         if self.process and self.process.returncode is None:
@@ -276,7 +376,7 @@ class MinecraftPanel(App):
         if btn_id == "btn_start":
             self.start_server()
         elif btn_id == "btn_restart":
-            await self.restart_server()
+             self.restart_server()
         elif btn_id == "btn_stop":
             await self.send_command("stop")
         elif btn_id == "btn_kill":
@@ -291,14 +391,19 @@ class MinecraftPanel(App):
         elif btn_id == "btn_refresh_plugins":
             self.refresh_plugins()
 
+        elif btn_id == "btn_search_plugin":
+            self.search_plugins()
+
     async def on_input_submitted(self, event: Input.Submitted) -> None:
-        cmd = event.value.strip()
-        if cmd:
-            await self.send_command(cmd)
+        if event.input.id == "cmd_input":
+            cmd = event.value.strip()
+            if cmd:
+                await self.send_command(cmd)
             event.input.value = ""
+        elif event.input.id == "plugin_search_input":
+            self.search_plugins()
 
 
 if __name__ == "__main__":
     app = MinecraftPanel()
     app.run()
-
