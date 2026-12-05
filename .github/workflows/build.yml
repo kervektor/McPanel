@@ -1,0 +1,50 @@
+name: Build Linux & Windows
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact_name: McPanel-linux
+            dist_file: dist/McPanel
+          - os: windows-latest
+            artifact_name: McPanel-windows.exe
+            dist_file: dist/McPanel.exe
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Build binary
+        run: |
+          pyinstaller --onefile --name McPanel --collect-all textual panel.py
+
+      - name: Rename binary
+        shell: bash
+        run: |
+          mv ${{ matrix.dist_file }} ${{ matrix.artifact_name }}
+
+      - name: Upload to Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ matrix.artifact_name }}
